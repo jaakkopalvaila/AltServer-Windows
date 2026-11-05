@@ -597,14 +597,15 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 
 				odslog("GrandSlam status: au=" << (authTypeString.empty() ? "(none)" : authTypeString) << " hsc=" << hsc);
 
-				// An account without trusted devices can still be reported as trustedDeviceSecondaryAuth. Its
-				// trusted-device code request then sends an SMS, and the trusted-device validation answers that
-				// SMS code with HTTP 200 without accepting it. ALTSERVER_2FA=sms takes the SMS path instead.
-				const char* twoFactorMode = getenv("ALTSERVER_2FA");
-				if (isTwoFactorEnabled && twoFactorMode != nullptr && std::string(twoFactorMode) == "sms")
+				// How the verification code is delivered. ALTSERVER_2FA overrides the choice: "sms" or
+				// "trusteddevice"; the default, "auto", asks Apple's 2FA info. An account without trusted devices
+				// can still be reported as trustedDeviceSecondaryAuth. Its trusted-device code request then sends
+				// an SMS, and the trusted-device validation answers that SMS code with HTTP 200 without accepting it.
+				std::string twoFactorMode = "auto";
+				const char* twoFactorModeValue = getenv("ALTSERVER_2FA");
+				if (twoFactorModeValue != nullptr && strlen(twoFactorModeValue) > 0)
 				{
-					odslog("ALTSERVER_2FA=sms: requesting the verification code by SMS.");
-					isSMSTwoFactor = true;
+					twoFactorMode = twoFactorModeValue;
 				}
 
 				if (isTwoFactorEnabled)
@@ -613,9 +614,79 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 
 					if (verificationHandler.has_value())
 					{
-						auto codeTask = isSMSTwoFactor
-							? this->RequestSMSTwoFactorCode(adsid, idmsToken, anisetteData, *verificationHandler)
-							: this->RequestTwoFactorCode(adsid, idmsToken, anisetteData, isCodeAlreadySent, *verificationHandler);
+						auto handler = *verificationHandler;
+						auto usesSMS = std::make_shared<bool>(false);
+
+						pplx::task<bool> codeTask;
+						if (twoFactorMode == "sms" || twoFactorMode == "trusteddevice")
+						{
+							*usesSMS = (twoFactorMode == "sms") || isSMSTwoFactor;
+							odslog("ALTSERVER_2FA=" << twoFactorMode << ": two-factor code by " << (*usesSMS ? "SMS" : "trusted device") << ".");
+							codeTask = *usesSMS
+								? this->RequestSMSTwoFactorCode(adsid, idmsToken, anisetteData, 1, false, handler)
+								: this->RequestTwoFactorCode(adsid, idmsToken, anisetteData, isCodeAlreadySent, handler);
+						}
+						else
+						{
+							if (twoFactorMode != "auto")
+							{
+								odslog("Unknown ALTSERVER_2FA value " << twoFactorMode << ", using auto.");
+							}
+
+							codeTask = this->FetchTwoFactorInfo(adsid, idmsToken, anisetteData)
+							.then([=](web::json::value info) {
+								// Apple's 2FA info, the JSON GET /auth answers with: noTrustedDevices, trustedPhoneNumber.
+								std::optional<bool> noTrustedDevices;
+								if (info.is_object() && info.has_field(L"noTrustedDevices") && info.at(L"noTrustedDevices").is_boolean())
+								{
+									noTrustedDevices = info.at(L"noTrustedDevices").as_bool();
+								}
+
+								int phoneNumberID = 1;
+								std::string pushMode;
+								if (info.is_object() && info.has_field(L"trustedPhoneNumber") && info.at(L"trustedPhoneNumber").is_object())
+								{
+									auto phoneNumber = info.at(L"trustedPhoneNumber");
+									if (phoneNumber.has_field(L"id") && phoneNumber.at(L"id").is_integer())
+									{
+										phoneNumberID = phoneNumber.at(L"id").as_integer();
+									}
+
+									if (phoneNumber.has_field(L"pushMode") && phoneNumber.at(L"pushMode").is_string())
+									{
+										pushMode = StringFromWideString(phoneNumber.at(L"pushMode").as_string());
+									}
+								}
+
+								size_t phoneNumberCount = 0;
+								if (info.is_object() && info.has_field(L"trustedPhoneNumbers") && info.at(L"trustedPhoneNumbers").is_array())
+								{
+									phoneNumberCount = info.at(L"trustedPhoneNumbers").size();
+								}
+
+								odslog("2FA info: noTrustedDevices=" << (noTrustedDevices.has_value() ? (*noTrustedDevices ? "true" : "false") : "missing") <<
+									" trustedPhoneNumbers=" << phoneNumberCount << " phone id=" << phoneNumberID << " pushMode=" << (pushMode.empty() ? "(none)" : pushMode));
+
+								// Without trusted devices Apple sends the code by SMS on its own, as it does for
+								// fastlane and isideload, so it isn't requested a second time.
+								if (noTrustedDevices.value_or(false))
+								{
+									odslog("Two-factor code by SMS (no trusted devices).");
+									*usesSMS = true;
+									return this->RequestSMSTwoFactorCode(adsid, idmsToken, anisetteData, phoneNumberID, true, handler);
+								}
+
+								if (isSMSTwoFactor)
+								{
+									odslog("Two-factor code by SMS (au=secondaryAuth).");
+									*usesSMS = true;
+									return this->RequestSMSTwoFactorCode(adsid, idmsToken, anisetteData, phoneNumberID, false, handler);
+								}
+
+								odslog("Two-factor code by trusted device.");
+								return this->RequestTwoFactorCode(adsid, idmsToken, anisetteData, isCodeAlreadySent, handler);
+							});
+						}
 
 						return codeTask
 						.then([=](bool success) {
@@ -635,7 +706,7 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 								}
 
 								// The code was answered with success, but Apple didn't accept it for this sign-in.
-								std::string advice = isSMSTwoFactor ? "" : " If the code came by SMS, set ALTSERVER_2FA=sms and try again.";
+								std::string advice = *usesSMS ? "" : " If the code came by SMS, set ALTSERVER_2FA=sms and try again.";
 								odslog("Apple still requires two-factor authentication after the verification code (au=" << authTypeString << ")." << advice);
 								throw LocalizedError((int)APIErrorCode::RequiresTwoFactorAuthentication,
 									"Apple accepted the verification code but still requires two-factor authentication." + advice);
@@ -876,9 +947,12 @@ namespace
 		http_request request(httpMethod);
 		request.set_request_uri(uri_builder(web::uri::encode_uri(url)).to_string());
 
-		utility::stringstream_t stream;
-		body.serialize(stream);
-		request.set_body(StringFromWideString(stream.str()));
+		if (!body.is_null())
+		{
+			utility::stringstream_t stream;
+			body.serialize(stream);
+			request.set_body(StringFromWideString(stream.str()));
+		}
 
 		headers[L"Content-Type"] = L"application/json";
 		headers[L"Accept"] = L"application/json";
@@ -910,7 +984,7 @@ namespace
 
 		// The body names the trusted phone numbers, so only the status code goes to the log.
 		std::string text(data.begin(), data.end());
-		odslog("Received SMS 2FA response status code: " << response.status_code());
+		odslog("Received 2FA JSON response status code: " << response.status_code());
 
 		web::json::value json = web::json::value::null();
 		if (!text.empty())
@@ -1130,25 +1204,55 @@ pplx::task<bool> AppleAPI::RequestTwoFactorCode(
 			return task;
 }
 
+pplx::task<web::json::value> AppleAPI::FetchTwoFactorInfo(
+	std::string dsid,
+	std::string idmsToken,
+	std::shared_ptr<AnisetteData> anisetteData)
+{
+	// Reads the account's 2FA info (trusted phone numbers, whether it has trusted devices). Only reads, so
+	// it sends no code. Any failure gives null, and the caller falls back to the sign-in response.
+	auto request = SMSRequest(methods::GET, L"/auth", web::json::value::null(), TwoFactorHeaders(dsid, idmsToken, anisetteData));
+
+	return this->gsaClient().request(request)
+		.then([=](http_response response)
+			{
+				return response.content_ready();
+			})
+		.then([=](pplx::task<http_response> task)
+			{
+				try
+				{
+					return SMSResponse(task.get()).second;
+				}
+				catch (std::exception& exception)
+				{
+					odslog("Couldn't read 2FA info. " << exception.what());
+					return web::json::value::null();
+				}
+			});
+}
+
 pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 	std::string dsid,
 	std::string idmsToken,
 	std::shared_ptr<AnisetteData> anisetteData,
+	int phoneNumberID,
+	bool isCodeAlreadySent,
 	const std::function <pplx::task<std::optional<std::string>>(void)>& verificationHandler)
 {
-	// Like isideload, use the account's first trusted phone number, which has id 1.
 	auto phoneNumber = web::json::value::object();
-	phoneNumber[L"id"] = web::json::value::number(1);
+	phoneNumber[L"id"] = web::json::value::number(phoneNumberID);
 
 	auto body = web::json::value::object();
 	body[L"phoneNumber"] = phoneNumber;
 	body[L"mode"] = web::json::value::string(L"sms");
 
-	odslog("Requesting an SMS code for anisette device " << AnisetteDeviceIDPrefix(anisetteData) << ".");
-	auto request = SMSRequest(methods::PUT, L"/auth/verify/phone", body, TwoFactorHeaders(dsid, idmsToken, anisetteData));
+	// Sends PUT /auth/verify/phone, which makes Apple send an SMS unless a code is still pending.
+	auto requestSMS = [=]() -> pplx::task<void> {
+		odslog("Requesting an SMS code for phone id " << phoneNumberID << ", anisette device " << AnisetteDeviceIDPrefix(anisetteData) << ".");
+		auto request = SMSRequest(methods::PUT, L"/auth/verify/phone", body, TwoFactorHeaders(dsid, idmsToken, anisetteData));
 
-	auto handler = verificationHandler;
-	auto task = this->gsaClient().request(request)
+		return this->gsaClient().request(request)
 		.then([=](http_response response)
 			{
 				return response.content_ready();
@@ -1186,14 +1290,44 @@ pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 				}
 
 				throw SMSError(statusCode, serviceError);
-			})
-		.then([handler]()
+			});
+	};
+
+	// Typing "resend" instead of a code requests a new SMS once, for when the expected one doesn't arrive.
+	auto handler = verificationHandler;
+	auto askForCode = [=]() -> pplx::task<std::optional<std::string>> {
+		odslog("Enter the code, or enter resend if no SMS arrives.");
+		return handler()
+		.then([=](std::optional<std::string> code) -> pplx::task<std::optional<std::string>> {
+			if (!code.has_value() || *code != "resend")
 			{
-				return handler();
+				return pplx::task_from_result(code);
+			}
+
+			return requestSMS().then([handler]() { return handler(); });
+		});
+	};
+
+	pplx::task<void> smsTask;
+	if (isCodeAlreadySent)
+	{
+		odslog("Apple sends the code by SMS on its own for this account, so AltServer doesn't request another one.");
+		smsTask = pplx::task_from_result();
+	}
+	else
+	{
+		smsTask = requestSMS();
+	}
+
+	auto task = smsTask
+		.then([=]()
+			{
+				return askForCode();
 			})
 		.then([=](std::optional<std::string> verificationCode)
 			{
-				if (!verificationCode.has_value())
+				// A second "resend" is not a code either.
+				if (!verificationCode.has_value() || *verificationCode == "resend")
 				{
 					throw APIError(APIErrorCode::RequiresTwoFactorAuthentication);
 				}
