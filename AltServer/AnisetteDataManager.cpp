@@ -398,7 +398,6 @@ std::shared_ptr<AnisetteData> AnisetteDataManager::FetchAnisetteData()
 			return;
 		}
 
-		odslog("OTP: " << otp->description() << " MachineID: " << machineID->description());
 
 		/* Device Hardware */
 
@@ -541,7 +540,7 @@ bool AnisetteDataManager::ReprovisionDevice(std::function<void(void)> provisionC
 			}
 		}
 
-		odslog("Reprovisioned Anisette:" << anisetteDictionary->description());
+		odslog("Reprovisioned anisette data.");
 
 		AltServerApp::instance()->setReprovisionedDevice(true);
 

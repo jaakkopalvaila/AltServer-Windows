@@ -73,10 +73,9 @@ std::ostream& operator<<(std::ostream& os, const AnisetteData& anisetteData)
 
 	strftime(dateString, sizeof dateString, "%FT%T%z", tm);
 
-	os << "MachineID : " << anisetteData.machineID() <<
-		"\nOne-Time Password: " << anisetteData.oneTimePassword() <<
-		"\nLocal User ID: " << anisetteData.localUserID() <<
-		"\nDevice UDID: " << anisetteData.deviceUniqueIdentifier() <<
+	// Machine ID, one-time password and local user ID identify this device to Apple, so they stay out
+	// of logs; the start of the device ID is enough to tell anisette identities apart.
+	os << "Device ID: " << anisetteData.deviceUniqueIdentifier().substr(0, 8) << "..." <<
 		"\nDevice Description: " << anisetteData.deviceDescription() <<
 		"\nDate: " << dateString;
 

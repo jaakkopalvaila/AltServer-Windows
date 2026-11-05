@@ -292,8 +292,6 @@ BOOL CALLBACK TwoFactorDlgProc(HWND hwnd, UINT Message, WPARAM wParam, LPARAM lP
 			wchar_t verificationCode[512];
 			Edit_GetText(verificationCodeTextField, verificationCode, 512);
 
-			odslog("Verification Code:" << verificationCode);
-
 			_verificationCode = StringFromWideString(verificationCode);
 
 			EndDialog(hwnd, IDOK);

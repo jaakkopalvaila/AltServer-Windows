@@ -494,26 +494,6 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 				unsigned char* hmac_out = (unsigned char*)malloc(digest_len);
 				cchmac(di_info, hmacKey.size(), hmacKey.data(), digest_len, digest, hmac_out);
 
-				odslog("HMAC_OUT:");
-				for (int i = 0; i < digest_len; i++)
-				{
-					char str[8];
-					char byte = ((char*)hmac_out)[i];
-					_itoa(byte, str, 10);
-
-					odslog("Byte:" << str);
-				}
-
-				odslog("NP:");
-				for (int i = 0; i < digest_len; i++)
-				{
-					char str[8];
-					char byte = ((char*)npBytes)[i];
-					_itoa(byte, str, 10);
-
-					odslog("Byte:" << str);
-				}
-
 				/*
 				if (cc_cmp_safe(digest_len, hmac_out, np.data()))
 				{
@@ -527,8 +507,6 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 					odslog("ERROR: Could not decrypt login response.");
 					throw APIError(APIErrorCode::AuthenticationHandshakeFailed);
 				}
-
-				odslog("Data: " << decryptedData->data());
 
 				plist_t decryptedPlist = nullptr;
 				plist_from_xml((const char *)decryptedData->data(), (int)decryptedData->size(), &decryptedPlist);
@@ -819,7 +797,7 @@ pplx::task<std::string> AppleAPI::FetchAuthToken(std::map<std::string, plist_t> 
 		char* token = nullptr;
 		plist_get_string_val(tokenNode, &token);
 
-		odslog("Got token for " << app << "!\nValue : " << token);
+		odslog("Got token for " << app << ".");
 
 		return std::string(token);
 	});
@@ -930,8 +908,9 @@ namespace
 			}
 		}
 
+		// The body names the trusted phone numbers, so only the status code goes to the log.
 		std::string text(data.begin(), data.end());
-		odslog("Received SMS 2FA response status code: " << response.status_code() << " " << text);
+		odslog("Received SMS 2FA response status code: " << response.status_code());
 
 		web::json::value json = web::json::value::null();
 		if (!text.empty())
