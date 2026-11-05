@@ -609,6 +609,18 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 					isTwoFactorEnabled = true;
 				}
 
+				odslog("GrandSlam status: au=" << (authTypeString.empty() ? "(none)" : authTypeString) << " hsc=" << hsc);
+
+				// An account without trusted devices can still be reported as trustedDeviceSecondaryAuth. Its
+				// trusted-device code request then sends an SMS, and the trusted-device validation answers that
+				// SMS code with HTTP 200 without accepting it. ALTSERVER_2FA=sms takes the SMS path instead.
+				const char* twoFactorMode = getenv("ALTSERVER_2FA");
+				if (isTwoFactorEnabled && twoFactorMode != nullptr && std::string(twoFactorMode) == "sms")
+				{
+					odslog("ALTSERVER_2FA=sms: requesting the verification code by SMS.");
+					isSMSTwoFactor = true;
+				}
+
 				if (isTwoFactorEnabled)
 				{
 					odslog("Requires two factor...");
@@ -623,6 +635,25 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 						.then([=](bool success) {
 							// Sign in again with fresh anisette data: Apple rejects a one-time password that was already used.
 							return this->Authenticate(appleID, password, this->RefreshedAnisetteData(anisetteData), std::nullopt);
+						})
+						.then([=](pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>> task) {
+							try
+							{
+								return task.get();
+							}
+							catch (APIError& error)
+							{
+								if (error.code() != (int)APIErrorCode::RequiresTwoFactorAuthentication)
+								{
+									throw;
+								}
+
+								// The code was answered with success, but Apple didn't accept it for this sign-in.
+								std::string advice = isSMSTwoFactor ? "" : " If the code came by SMS, set ALTSERVER_2FA=sms and try again.";
+								odslog("Apple still requires two-factor authentication after the verification code (au=" << authTypeString << ")." << advice);
+								throw LocalizedError((int)APIErrorCode::RequiresTwoFactorAuthentication,
+									"Apple accepted the verification code but still requires two-factor authentication." + advice);
+							}
 						});
 					}
 					else
@@ -1125,17 +1156,17 @@ pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 		.then([=](http_response response)
 			{
 				auto [statusCode, json] = SMSResponse(response);
-				if (statusCode >= 200 && statusCode < 300)
+				auto serviceError = SMSServiceError(json);
+				if (statusCode >= 200 && statusCode < 300 && !serviceError.has_value())
 				{
-					odslog("Apple sent a verification code by SMS.");
+					odslog("Apple sent a verification code by SMS. Enter the code from that SMS, the newest one.");
 					return;
 				}
 
-				auto serviceError = SMSServiceError(json);
 				if (serviceError.has_value() && (serviceError->first == "-22979" || serviceError->first == "-22981"))
 				{
 					// Apple won't send another code yet, but the last one it sent still works.
-					odslog("Apple didn't send a new SMS code (" << serviceError->first << "); the previous code is still valid.");
+					odslog("Apple didn't send a new SMS code (" << serviceError->first << "). Enter the code from the most recent SMS.");
 					return;
 				}
 
@@ -1149,7 +1180,7 @@ pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 
 					if (!isSet(L"tooManyCodesSent") && !isSet(L"tooManyCodesValidated") && !isSet(L"securityCodeLocked") && !isSet(L"securityCodeCooldown"))
 					{
-						odslog("An SMS verification code is already pending.");
+						odslog("An SMS verification code is already pending. Enter the code from the most recent SMS.");
 						return;
 					}
 				}
@@ -1185,13 +1216,15 @@ pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 			})
 		.then([=](http_response response)
 			{
+				// Apple can report an error in the body of a 2xx answer, so the status alone doesn't mean success.
 				auto [statusCode, json] = SMSResponse(response);
-				if (statusCode >= 200 && statusCode < 300)
+				auto serviceError = SMSServiceError(json);
+				if (statusCode >= 200 && statusCode < 300 && !serviceError.has_value())
 				{
+					odslog("Apple accepted the SMS verification code.");
 					return true;
 				}
 
-				auto serviceError = SMSServiceError(json);
 				if (serviceError.has_value() && serviceError->first == "-21669")
 				{
 					throw APIError(APIErrorCode::IncorrectVerificationCode);
