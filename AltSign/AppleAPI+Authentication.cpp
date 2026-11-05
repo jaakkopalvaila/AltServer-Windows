@@ -553,6 +553,7 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 				}
 
 				bool isTwoFactorEnabled = false;
+				bool isSMSTwoFactor = false;
 				std::string authTypeString;
 
 				auto authTypeNode = plist_dict_get_item(statusDictionary, "au");
@@ -569,6 +570,12 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 					if (authTypeString == "trustedDeviceSecondaryAuth")
 					{
 						isTwoFactorEnabled = true;
+					}
+					else if (authTypeString == "secondaryAuth")
+					{
+						// No trusted device, so the code comes by SMS to a trusted phone number.
+						isTwoFactorEnabled = true;
+						isSMSTwoFactor = true;
 					}
 				}
 
@@ -608,7 +615,11 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 
 					if (verificationHandler.has_value())
 					{
-						return this->RequestTwoFactorCode(adsid, idmsToken, anisetteData, isCodeAlreadySent, *verificationHandler)
+						auto codeTask = isSMSTwoFactor
+							? this->RequestSMSTwoFactorCode(adsid, idmsToken, anisetteData, *verificationHandler)
+							: this->RequestTwoFactorCode(adsid, idmsToken, anisetteData, isCodeAlreadySent, *verificationHandler);
+
+						return codeTask
 						.then([=](bool success) {
 							// Sign in again with fresh anisette data: Apple rejects a one-time password that was already used.
 							return this->Authenticate(appleID, password, this->RefreshedAnisetteData(anisetteData), std::nullopt);
@@ -789,6 +800,137 @@ std::shared_ptr<AnisetteData> AppleAPI::RefreshedAnisetteData(std::shared_ptr<An
 	return current;
 }
 
+namespace
+{
+	// Headers for GSA's two-factor endpoints, which identify the session by dsid and GsIdmsToken.
+	std::map<utility::string_t, utility::string_t> TwoFactorHeaders(std::string dsid, std::string idmsToken, std::shared_ptr<AnisetteData> anisetteData)
+	{
+		time_t time;
+		struct tm* tm;
+		char dateString[64];
+
+		time = anisetteData->date().tv_sec;
+		tm = localtime(&time);
+
+		strftime(dateString, sizeof dateString, "%FT%T%z", tm);
+
+		std::string identityToken = dsid + ":" + idmsToken;
+
+		std::vector<unsigned char> identityTokenData(identityToken.begin(), identityToken.end());
+		auto encodedIdentityToken = utility::conversions::to_base64(identityTokenData);
+
+		return {
+			{L"Content-Type", L"text/x-xml-plist"},
+			{L"User-Agent", L"Xcode"},
+			{L"Accept", L"text/x-xml-plist"},
+			{L"Accept-Language", L"en-us"},
+			{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"},
+			{L"X-Xcode-Version", L"11.2 (11B41)"},
+
+			{L"X-Apple-Identity-Token", encodedIdentityToken},
+			{L"X-Apple-I-MD-M", WideStringFromString(anisetteData->machineID()) },
+			{L"X-Apple-I-MD", WideStringFromString(anisetteData->oneTimePassword()) },
+			{L"X-Apple-I-MD-LU", WideStringFromString(anisetteData->localUserID()) },
+			{L"X-Apple-I-MD-RINFO", WideStringFromString(std::to_string(anisetteData->routingInfo())) },
+
+			{L"X-Mme-Device-Id", WideStringFromString(anisetteData->deviceUniqueIdentifier()) },
+			{L"X-Mme-Client-Info", WideStringFromString(anisetteData->deviceDescription()) },
+			{L"X-Apple-I-Client-Time", WideStringFromString(dateString) },
+			{L"X-Apple-Locale", WideStringFromString(anisetteData->locale()) },
+			{L"X-Apple-I-TimeZone", WideStringFromString(anisetteData->timeZone()) },
+		};
+	}
+
+	// The SMS endpoints take and return JSON instead of property lists (rileytestut/AltSign#62, isideload).
+	http_request SMSRequest(web::http::method httpMethod, std::wstring url, web::json::value body, std::map<utility::string_t, utility::string_t> headers)
+	{
+		http_request request(httpMethod);
+		request.set_request_uri(uri_builder(web::uri::encode_uri(url)).to_string());
+
+		utility::stringstream_t stream;
+		body.serialize(stream);
+		request.set_body(StringFromWideString(stream.str()));
+
+		headers[L"Content-Type"] = L"application/json";
+		headers[L"Accept"] = L"application/json";
+		for (auto& pair : headers)
+		{
+			if (request.headers().has(pair.first))
+			{
+				request.headers().remove(pair.first);
+			}
+
+			request.headers().add(pair.first, pair.second);
+		}
+
+		return request;
+	}
+
+	// Reads an SMS endpoint's response. The body is JSON, or empty; anything else becomes null.
+	std::pair<int, web::json::value> SMSResponse(http_response response)
+	{
+		auto data = response.extract_vector().get();
+		if (data.size() > 0 && data[0] != '{')
+		{
+			std::vector<uint8_t> decompressedData;
+			if (decompress((const uint8_t*)data.data(), (size_t)data.size(), decompressedData))
+			{
+				data = decompressedData;
+			}
+		}
+
+		std::string text(data.begin(), data.end());
+		odslog("Received SMS 2FA response status code: " << response.status_code() << " " << text);
+
+		web::json::value json = web::json::value::null();
+		if (!text.empty())
+		{
+			try
+			{
+				json = web::json::value::parse(WideStringFromString(text));
+			}
+			catch (web::json::json_exception&)
+			{
+			}
+		}
+
+		return std::make_pair((int)response.status_code(), json);
+	}
+
+	// Apple's own error in an SMS response: the code ("-21669") and message of the first serviceErrors entry.
+	std::optional<std::pair<std::string, std::string>> SMSServiceError(const web::json::value& json)
+	{
+		if (!json.is_object() || !json.has_field(L"serviceErrors") || !json.at(L"serviceErrors").is_array() || json.at(L"serviceErrors").size() == 0)
+		{
+			return std::nullopt;
+		}
+
+		auto error = json.at(L"serviceErrors").at(0);
+
+		auto field = [&error](const utility::char_t* name) -> std::string {
+			return error.has_field(name) && error.at(name).is_string() ? StringFromWideString(error.at(name).as_string()) : "";
+		};
+
+		std::string message = field(L"title");
+		if (!field(L"message").empty())
+		{
+			message += (message.empty() ? "" : " ") + field(L"message");
+		}
+
+		return std::make_pair(field(L"code"), message);
+	}
+
+	LocalizedError SMSError(int statusCode, std::optional<std::pair<std::string, std::string>> serviceError)
+	{
+		if (serviceError.has_value() && !serviceError->second.empty())
+		{
+			return LocalizedError(atoi(serviceError->first.c_str()), serviceError->second);
+		}
+
+		return LocalizedError(statusCode, "Apple's authentication servers returned an error (HTTP " + std::to_string(statusCode) + ").");
+	}
+}
+
 pplx::task<bool> AppleAPI::RequestTwoFactorCode(
 	std::string dsid,
 	std::string idmsToken,
@@ -803,40 +945,7 @@ pplx::task<bool> AppleAPI::RequestTwoFactorCode(
 	http_request request(methods::GET);
 	request.set_request_uri(builder.to_string());
 
-	time_t time;
-	struct tm* tm;
-	char dateString[64];
-
-	time = anisetteData->date().tv_sec;
-	tm = localtime(&time);
-
-	strftime(dateString, sizeof dateString, "%FT%T%z", tm);
-
-	std::string identityToken = dsid + ":" + idmsToken;
-
-	std::vector<unsigned char> identityTokenData(identityToken.begin(), identityToken.end());
-	auto encodedIdentityToken = utility::conversions::to_base64(identityTokenData);
-
-	std::map<utility::string_t, utility::string_t> headers = {
-		{L"Content-Type", L"text/x-xml-plist"},
-		{L"User-Agent", L"Xcode"},
-		{L"Accept", L"text/x-xml-plist"},
-		{L"Accept-Language", L"en-us"},
-		{L"X-Apple-App-Info", L"com.apple.gs.xcode.auth"},
-		{L"X-Xcode-Version", L"11.2 (11B41)"},
-
-		{L"X-Apple-Identity-Token", encodedIdentityToken},
-		{L"X-Apple-I-MD-M", WideStringFromString(anisetteData->machineID()) },
-		{L"X-Apple-I-MD", WideStringFromString(anisetteData->oneTimePassword()) },
-		{L"X-Apple-I-MD-LU", WideStringFromString(anisetteData->localUserID()) },
-		{L"X-Apple-I-MD-RINFO", WideStringFromString(std::to_string(anisetteData->routingInfo())) },
-
-		{L"X-Mme-Device-Id", WideStringFromString(anisetteData->deviceUniqueIdentifier()) },
-		{L"X-Mme-Client-Info", WideStringFromString(anisetteData->deviceDescription()) },
-		{L"X-Apple-I-Client-Time", WideStringFromString(dateString) },
-		{L"X-Apple-Locale", WideStringFromString(anisetteData->locale()) },
-		{L"X-Apple-I-TimeZone", WideStringFromString(anisetteData->timeZone()) },
-	};
+	auto headers = TwoFactorHeaders(dsid, idmsToken, anisetteData);
 
 	for (auto& pair : headers)
 	{
@@ -989,6 +1098,109 @@ pplx::task<bool> AppleAPI::RequestTwoFactorCode(
 					});
 
 			return task;
+}
+
+pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
+	std::string dsid,
+	std::string idmsToken,
+	std::shared_ptr<AnisetteData> anisetteData,
+	const std::function <pplx::task<std::optional<std::string>>(void)>& verificationHandler)
+{
+	// Like isideload, use the account's first trusted phone number, which has id 1.
+	auto phoneNumber = web::json::value::object();
+	phoneNumber[L"id"] = web::json::value::number(1);
+
+	auto body = web::json::value::object();
+	body[L"phoneNumber"] = phoneNumber;
+	body[L"mode"] = web::json::value::string(L"sms");
+
+	auto request = SMSRequest(methods::PUT, L"/auth/verify/phone", body, TwoFactorHeaders(dsid, idmsToken, anisetteData));
+
+	auto handler = verificationHandler;
+	auto task = this->gsaClient().request(request)
+		.then([=](http_response response)
+			{
+				return response.content_ready();
+			})
+		.then([=](http_response response)
+			{
+				auto [statusCode, json] = SMSResponse(response);
+				if (statusCode >= 200 && statusCode < 300)
+				{
+					odslog("Apple sent a verification code by SMS.");
+					return;
+				}
+
+				auto serviceError = SMSServiceError(json);
+				if (serviceError.has_value() && (serviceError->first == "-22979" || serviceError->first == "-22981"))
+				{
+					// Apple won't send another code yet, but the last one it sent still works.
+					odslog("Apple didn't send a new SMS code (" << serviceError->first << "); the previous code is still valid.");
+					return;
+				}
+
+				// 412 with the challenge, and no error, means a code was already sent and still waits to be entered.
+				if (statusCode == 412 && !serviceError.has_value() && json.is_object() && json.has_field(L"securityCode"))
+				{
+					auto securityCode = json.at(L"securityCode");
+					auto isSet = [&securityCode](const utility::char_t* name) {
+						return securityCode.has_field(name) && securityCode.at(name).is_boolean() && securityCode.at(name).as_bool();
+					};
+
+					if (!isSet(L"tooManyCodesSent") && !isSet(L"tooManyCodesValidated") && !isSet(L"securityCodeLocked") && !isSet(L"securityCodeCooldown"))
+					{
+						odslog("An SMS verification code is already pending.");
+						return;
+					}
+				}
+
+				throw SMSError(statusCode, serviceError);
+			})
+		.then([handler]()
+			{
+				return handler();
+			})
+		.then([=](std::optional<std::string> verificationCode)
+			{
+				if (!verificationCode.has_value())
+				{
+					throw APIError(APIErrorCode::RequiresTwoFactorAuthentication);
+				}
+
+				auto securityCode = web::json::value::object();
+				securityCode[L"code"] = web::json::value::string(WideStringFromString(*verificationCode));
+
+				auto body = web::json::value::object();
+				body[L"securityCode"] = securityCode;
+				body[L"phoneNumber"] = phoneNumber;
+				body[L"mode"] = web::json::value::string(L"sms");
+
+				// Typing the code can take longer than the one-time password stays valid.
+				auto request = SMSRequest(methods::POST, L"/auth/verify/phone/securitycode", body, TwoFactorHeaders(dsid, idmsToken, this->RefreshedAnisetteData(anisetteData)));
+				return this->gsaClient().request(request);
+			})
+		.then([=](http_response response)
+			{
+				return response.content_ready();
+			})
+		.then([=](http_response response)
+			{
+				auto [statusCode, json] = SMSResponse(response);
+				if (statusCode >= 200 && statusCode < 300)
+				{
+					return true;
+				}
+
+				auto serviceError = SMSServiceError(json);
+				if (serviceError.has_value() && serviceError->first == "-21669")
+				{
+					throw APIError(APIErrorCode::IncorrectVerificationCode);
+				}
+
+				throw SMSError(statusCode, serviceError);
+			});
+
+	return task;
 }
 
 pplx::task<std::shared_ptr<Account>> AppleAPI::FetchAccount(std::shared_ptr<AppleAPISession> session)

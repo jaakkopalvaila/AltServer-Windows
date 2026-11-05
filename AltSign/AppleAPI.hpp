@@ -112,6 +112,12 @@ private:
 		bool isCodeAlreadySent,
 		const std::function <pplx::task<std::optional<std::string>>(void)>& verificationHandler);
 
+	pplx::task<bool> RequestSMSTwoFactorCode(
+		std::string dsid,
+		std::string idmsToken,
+		std::shared_ptr<AnisetteData> anisetteData,
+		const std::function <pplx::task<std::optional<std::string>>(void)>& verificationHandler);
+
 	std::shared_ptr<AnisetteData> RefreshedAnisetteData(std::shared_ptr<AnisetteData> current);
 
 	template<typename T>
