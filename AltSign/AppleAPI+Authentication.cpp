@@ -216,6 +216,12 @@ std::vector<unsigned char> ALTCreateAppTokensChecksum(std::vector<unsigned char>
 	return checksum;
 }
 
+// The first 8 characters of the anisette Device-Id, enough to tell identities apart in the log.
+static std::string AnisetteDeviceIDPrefix(std::shared_ptr<AnisetteData> anisetteData)
+{
+	return anisetteData != nullptr ? anisetteData->deviceUniqueIdentifier().substr(0, 8) : "(none)";
+}
+
 pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>> AppleAPI::Authenticate(
 	std::string appleID,
 	std::string password,
@@ -226,6 +232,8 @@ pplx::task<std::pair<std::shared_ptr<Account>, std::shared_ptr<AppleAPISession>>
 	{
 		RNG = ccrng(NULL);
 	}
+
+	odslog("Signing in with anisette device " << AnisetteDeviceIDPrefix(anisetteData) << ".");
 
 	auto adsidValue = std::make_shared<std::string>("");
 	auto sessionValue = std::make_shared<AppleAPISession>();
@@ -824,7 +832,19 @@ std::shared_ptr<AnisetteData> AppleAPI::RefreshedAnisetteData(std::shared_ptr<An
 		auto fresh = this->anisetteDataRefreshHandler();
 		if (fresh != nullptr)
 		{
-			return fresh;
+			// A refresh must keep the identity the sign-in started with: Apple ties the verification code to
+			// it, so a code validated for one device doesn't count for a sign-in from another. Some anisette
+			// servers (new.ani.sidestore.io) hand out a new identity on every request, so keep the current
+			// data, one-time password included, unless the refresh came back as the same device.
+			if (fresh->deviceUniqueIdentifier() == current->deviceUniqueIdentifier() &&
+				fresh->localUserID() == current->localUserID() &&
+				fresh->machineID() == current->machineID())
+			{
+				odslog("Refreshed anisette data for device " << AnisetteDeviceIDPrefix(fresh) << ".");
+				return fresh;
+			}
+
+			odslog("Anisette server returned another device (" << AnisetteDeviceIDPrefix(fresh) << "), keeping " << AnisetteDeviceIDPrefix(current) << ".");
 		}
 	}
 
@@ -1145,6 +1165,7 @@ pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 	body[L"phoneNumber"] = phoneNumber;
 	body[L"mode"] = web::json::value::string(L"sms");
 
+	odslog("Requesting an SMS code for anisette device " << AnisetteDeviceIDPrefix(anisetteData) << ".");
 	auto request = SMSRequest(methods::PUT, L"/auth/verify/phone", body, TwoFactorHeaders(dsid, idmsToken, anisetteData));
 
 	auto handler = verificationHandler;
@@ -1207,7 +1228,9 @@ pplx::task<bool> AppleAPI::RequestSMSTwoFactorCode(
 				body[L"mode"] = web::json::value::string(L"sms");
 
 				// Typing the code can take longer than the one-time password stays valid.
-				auto request = SMSRequest(methods::POST, L"/auth/verify/phone/securitycode", body, TwoFactorHeaders(dsid, idmsToken, this->RefreshedAnisetteData(anisetteData)));
+				auto codeAnisetteData = this->RefreshedAnisetteData(anisetteData);
+				odslog("Checking the SMS code for anisette device " << AnisetteDeviceIDPrefix(codeAnisetteData) << ".");
+				auto request = SMSRequest(methods::POST, L"/auth/verify/phone/securitycode", body, TwoFactorHeaders(dsid, idmsToken, codeAnisetteData));
 				return this->gsaClient().request(request);
 			})
 		.then([=](http_response response)
