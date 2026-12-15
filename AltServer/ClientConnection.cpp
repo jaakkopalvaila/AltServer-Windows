@@ -488,8 +488,6 @@ pplx::task<void> ClientConnection::SendResponse(web::json::value json)
 
 	std::memcpy(responseSizeData.data(), &size, sizeof(size));
 
-	std::cout << "Represented Value: " << *((int32_t*)responseSizeData.data()) << std::endl;
-
 	auto task = this->SendData(responseSizeData)
 	.then([this, responseData]() mutable {
 		return this->SendData(responseData);

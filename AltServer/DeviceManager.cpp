@@ -322,6 +322,7 @@ pplx::task<void> DeviceManager::InstallApp(std::string appFilepath, std::string 
 			}
 
 			int writtenFiles = 0;
+			std::cout << "Writing " << numberOfFiles << " files to the device..." << std::endl;
 
 			try
 			{
@@ -535,7 +536,8 @@ void DeviceManager::WriteFile(afc_client_t client, std::string filepath, std::st
 	std::replace(destinationPath.begin(), destinationPath.end(), '\\', '/');
 	destinationPath = replace_all(destinationPath, "__colon__", ":");
 
-	odslog("Writing File: " << filepath.c_str() << " to: " << destinationPath.c_str());
+	// No line per file: an app has thousands, written from several threads, and the lines flooded the
+	// journal. The install logs the number of files once, and errors throw DeviceWriteFailed.
     
     auto data = readFile(filepath.c_str());
     

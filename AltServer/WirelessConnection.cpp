@@ -42,36 +42,38 @@ void WirelessConnection::Disconnect()
 pplx::task<void> WirelessConnection::SendData(std::vector<unsigned char>& data)
 {
 	return pplx::create_task([this, data]() {
-		fd_set input_set;
-		fd_set copy_set;
+		// No log line per message: AltServer sends AltStore a progress update for every file it writes to
+		// the phone, and the five lines for each flooded the journal during an install.
+		// Before, the loop always stopped after the first send() and sent from the start of the buffer, so
+		// a partial send lost the rest; a failed send() (-1) was counted as sent bytes.
+		size_t totalSentBytes = 0;
 
-		int64_t totalSentBytes = 0;
-
-		while (true)
+		while (totalSentBytes < data.size())
 		{
-			struct timeval tv;
-			tv.tv_sec = 1; /* 1 second timeout */
-			tv.tv_usec = 0; /* no microseconds. */
-
-			/* Selection */
-			FD_ZERO(&input_set);   /* Empty the FD Set */
-			FD_SET(this->socket(), &input_set);  /* Listen to the input descriptor */
-
-			FD_ZERO(&copy_set);   /* Empty the FD Set */
-			FD_SET(this->socket(), &copy_set);  /* Listen to the input descriptor */
-
-			ssize_t sentBytes = send(this->socket(), (const char*)data.data(), (size_t)(data.size() - totalSentBytes), 0);
-			totalSentBytes += sentBytes;
-
-			std::cout << "Sent Bytes Count: " << sentBytes << " (" << totalSentBytes << ")" << std::endl;
-
-			if (totalSentBytes >= sentBytes)
+			int socket = this->socket();
+			ssize_t sentBytes = send(socket, (const char*)data.data() + totalSentBytes, data.size() - totalSentBytes, 0);
+			if (sentBytes < 0)
 			{
-				break;
+				if (errno == EINTR)
+				{
+					continue;
+				}
+				if (errno == EAGAIN || errno == EWOULDBLOCK)
+				{
+					fd_set output_set;
+					FD_ZERO(&output_set);
+					FD_SET(socket, &output_set);
+					struct timeval tv;
+					tv.tv_sec = 1;
+					tv.tv_usec = 0;
+					select(socket + 1, NULL, &output_set, NULL, &tv);
+					continue;
+				}
+				odslog("Send failed: error " << errno << " after " << totalSentBytes << " of " << data.size() << " bytes");
+				throw ServerError(ServerErrorCode::LostConnection);
 			}
+			totalSentBytes += (size_t)sentBytes;
 		}
-
-		std::cout << "Sent Data: " << totalSentBytes << " Bytes" << std::endl;
 		});
 }
 
