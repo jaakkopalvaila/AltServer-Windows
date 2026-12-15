@@ -2,6 +2,7 @@
 
 #include <WinSock2.h>
 #include <cpprest/json.h>
+#include <cerrno>
 
 #define odslog(msg) { std::stringstream ss; ss << msg << std::endl; OutputDebugStringA(ss.str().c_str()); }
 
@@ -78,12 +79,23 @@ pplx::task<std::vector<unsigned char>> WirelessConnection::ReceiveData(int size)
 {
 	return pplx::create_task([this, size]() {
 		std::vector<unsigned char> data;
+		if (size <= 0)
+		{
+			return data;
+		}
 		data.reserve(size);
 
 		char buffer[4096];
 
 		fd_set          input_set;
 		fd_set          copy_set;
+
+		// A line for every 4 KB flooded the journal: about 63,000 lines for a 126 MB app, and journald
+		// dropped most of them, together with the real errors. Log large transfers in 10 % steps only;
+		// the caller already logs the size of every receive.
+		const size_t total = (size_t)size;
+		const size_t progressStep = total >= (1 << 20) ? total / 10 : 0;
+		size_t nextProgress = progressStep;
 
 		while (true)
 		{
@@ -92,7 +104,6 @@ pplx::task<std::vector<unsigned char>> WirelessConnection::ReceiveData(int size)
 			tv.tv_usec = 0; /* no microseconds. */
 
 			int socket = this->socket();
-			std::cout << "Checking socket: " << socket << std::endl;
 
 			/* Selection */
 			FD_ZERO(&input_set);   /* Empty the FD Set */
@@ -101,7 +112,7 @@ pplx::task<std::vector<unsigned char>> WirelessConnection::ReceiveData(int size)
 			FD_ZERO(&copy_set);   /* Empty the FD Set */
 			FD_SET(socket, &copy_set);  /* Listen to the input descriptor */
 
-			int result = select(this->socket() + 1, &input_set, &copy_set, NULL, &tv);
+			int result = select(socket + 1, &input_set, &copy_set, NULL, &tv);
 
 			if (result == 0)
 			{
@@ -109,19 +120,39 @@ pplx::task<std::vector<unsigned char>> WirelessConnection::ReceiveData(int size)
 			}
 			else if (result == -1)
 			{
-				std::cout << "Error!" << std::endl;
+				if (errno == EINTR)
+				{
+					continue;
+				}
+				odslog("Receive failed: select() error " << errno << " on socket " << socket);
+				throw ServerError(ServerErrorCode::LostConnection);
 			}
 			else
 			{
-				ssize_t readBytes = recv(this->socket(), buffer, min((ssize_t)4096, (ssize_t)(size - data.size())), 0);
-				for (int i = 0; i < readBytes; i++)
+				ssize_t readBytes = recv(socket, buffer, min((ssize_t)4096, (ssize_t)(total - data.size())), 0);
+				if (readBytes < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
 				{
-					data.push_back(buffer[i]);
+					continue;
+				}
+				if (readBytes <= 0)
+				{
+					// 0: the other side closed the connection; -1: an error. Before, the loop tried again
+					// at once, for ever, and wrote a log line each time.
+					odslog("Receive failed: connection closed after " << data.size() << " of " << total << " bytes");
+					throw ServerError(ServerErrorCode::LostConnection);
+				}
+				data.insert(data.end(), buffer, buffer + readBytes);
+
+				if (progressStep > 0 && (data.size() >= nextProgress || data.size() >= total))
+				{
+					odslog("Received bytes: " << data.size() << " (of " << total << ")");
+					while (nextProgress <= data.size())
+					{
+						nextProgress += progressStep;
+					}
 				}
 
-				odslog("Received bytes: " << data.size() << "(of " << size << ")");
-
-				if (data.size() >= size)
+				if (data.size() >= total)
 				{
 					break;
 				}
